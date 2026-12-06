@@ -337,35 +337,18 @@ public class ClickService extends AccessibilityService {
             return;
         }
 
-        // 情况 B：回到了我们自己的桌面 —— 用户想离开，2 秒后自动挂断
-        if (cls.contains("homecoach")) {
-            Log.w(TAG, "离开通话界面到桌面，2 秒后挂断");
-            pendingHangup = true;
-            main.removeCallbacks(leaveHangup);
-            main.postDelayed(leaveHangup, LEAVE_HANGUP_MS);
-            main.postDelayed(afterHangup, LEAVE_HANGUP_MS + 3000);
-            return;
-        }
-
-        // 情况 C：切到了别的 App —— 豆包通话可能仍在后台，绝不抢麦克风
-        Log.w(TAG, "切到其他应用，通话可能仍在后台，暂不恢复监听");
+        // 情况 B：切到别的界面 —— 豆包通话可能仍在后台，绝不抢麦克风。
+        // 注意：这里不再对 Home 键做任何特殊处理，Home 就是系统的 Home。
+        // 通话是否结束交给「豆包自己切回聊天页」和「静默超时」判断。
+        Log.w(TAG, "离开通话界面，通话可能仍在后台，暂不恢复监听");
     }
 
     // ------------------------------------------------------------------
-    // 物理按键（本机音量键在系统 policy 层被消费，收不到，保留作兼容）
+    // 注意：这里**不再**覆写 onKeyEvent。
+    // 之前为了拿音量上键当触发器，返回 true 把它吞掉了，导致用户无法调音量。
+    // 而且实测这台机器上系统在 policy 层就把音量键消费了，根本到不了无障碍层。
+    // 所以彻底不碰按键，音量键保持系统原生行为。
     // ------------------------------------------------------------------
-
-    @Override
-    protected boolean onKeyEvent(KeyEvent event) {
-        if (event.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP
-                && event.getAction() == KeyEvent.ACTION_DOWN
-                && event.getRepeatCount() == 0) {
-            Log.w(TAG, "volume-up -> fire");
-            MotionService.fire(this);
-            return true;
-        }
-        return false;
-    }
 
     // ------------------------------------------------------------------
     // 静默检测：读通话界面文字，变化即视为"有人在说话"
