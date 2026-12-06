@@ -30,16 +30,13 @@ import java.io.FileOutputStream;
 /**
  * 唤醒词常驻监听（sherpa-onnx 离线 KWS，无需任何账号）。
  *
- * 状态机：
- *   IDLE(监听中) --命中「豆包豆包」--> 播放提示音 + 释放麦克风 --> 启动豆包 + 点击通话
- *   CALL(通话中) --挂断/离开通话页--> IDLE(重新监听)
- *
- * 关键：命中后必须先停掉 AudioRecord 让出麦克风，再启动豆包，
- * 否则豆包会拿到一个仍被占用的录音通道，表现为「它听不到你说话」。
- *
- * 模型目录（assets/kws/）由 CI 下载解压，仓库里只提交 keywords.txt：
- *   encoder-*.onnx / decoder-*.onnx / joiner-*.onnx / tokens.txt / keywords.txt
- * 文件名按前缀匹配，所以模型换版本也不用改代码。
+ * 关键约束（都踩过坑）：
+ *  1. 命中唤醒词后必须先把麦克风彻底还给系统，再启动豆包；
+ *     否则豆包进了通话界面却收不到声音。
+ *  2. 释放动作必须在工作线程退出后做（不能在 worker 线程里 join 自己）。
+ *  3. 服务被系统重启时（START_STICKY），如果豆包正在通话，绝不能重新抢麦克风。
+ *  4. 本机 VOICE_RECOGNITION 源会被 AudioFlinger 拒绝，必须从 MIC 开始降级。
+ *  5. 360 OS 只放行 W/E 级日志，所以 diag() 用 Log.w 并落盘。
  */
 public class WakeWordService extends Service {
 
@@ -50,12 +47,15 @@ public class WakeWordService extends Service {
     private static final int SAMPLE_RATE = 16000;
     private static final String ASSET_DIR = "kws";
 
+    /** 释放麦克风后等多久再拉起豆包，给音频 HAL 一点时间收回输入通道 */
+    private static final long FIRE_DELAY_MS = 1200;
+
     private static volatile WakeWordService sInstance;
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private KeywordSpotter kws;
-    private AudioRecord audioRecord;
+    private volatile AudioRecord audioRecord;
     private Thread worker;
     private volatile boolean listening = false;
 
@@ -69,7 +69,12 @@ public class WakeWordService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startListening();
+        // 豆包通话期间绝不抢麦克风（服务可能被系统重启，这里必须拦住）
+        if (ClickService.isInCall()) {
+            diag("onStartCommand: 豆包通话中，跳过监听");
+        } else {
+            startListening();
+        }
         return START_STICKY;
     }
 
@@ -104,14 +109,9 @@ public class WakeWordService extends Service {
     }
 
     // ------------------------------------------------------------------
-    // 诊断输出
+    // 诊断
     // ------------------------------------------------------------------
 
-    /**
-     * 360 OS 只放行 Warning/Error 级别的第三方日志（Log.i 会被吞掉），
-     * 所以统一用 Log.w，并同时追加写入外部文件，方便 adb pull 出来看：
-     *   /sdcard/Android/data/com.homecoach.autostart/files/status.txt
-     */
     private void diag(String msg) {
         Log.w(TAG, msg);
         try {
@@ -130,7 +130,7 @@ public class WakeWordService extends Service {
     }
 
     // ------------------------------------------------------------------
-    // 引擎初始化
+    // 引擎
     // ------------------------------------------------------------------
 
     private boolean initEngine() {
@@ -138,7 +138,7 @@ public class WakeWordService extends Service {
         try {
             String[] files = getAssets().list(ASSET_DIR);
             if (files == null || files.length == 0) {
-                Log.e(TAG, "assets/" + ASSET_DIR + " 为空，模型没被打进 APK");
+                diag("assets/" + ASSET_DIR + " 为空");
                 return false;
             }
 
@@ -147,13 +147,18 @@ public class WakeWordService extends Service {
                 String n = f.toLowerCase();
                 if (n.equals("tokens.txt")) tokens = f;
                 else if (n.endsWith(".onnx")) {
-                    if (n.contains("encoder")) encoder = f;
-                    else if (n.contains("decoder")) decoder = f;
-                    else if (n.contains("joiner")) joiner = f;
+                    // 优先 int8，体积小、加载快
+                    if (n.contains("encoder")) {
+                        if (encoder == null || n.contains("int8")) encoder = f;
+                    } else if (n.contains("decoder")) {
+                        if (decoder == null || n.contains("int8")) decoder = f;
+                    } else if (n.contains("joiner")) {
+                        if (joiner == null || n.contains("int8")) joiner = f;
+                    }
                 }
             }
             if (encoder == null || decoder == null || joiner == null || tokens == null) {
-                Log.e(TAG, "模型文件不全: enc=" + encoder + " dec=" + decoder
+                diag("模型文件不全 enc=" + encoder + " dec=" + decoder
                         + " joi=" + joiner + " tok=" + tokens);
                 return false;
             }
@@ -178,16 +183,16 @@ public class WakeWordService extends Service {
             cfg.setFeatConfig(feat);
             cfg.setModelConfig(model);
             cfg.setKeywordsFile(ASSET_DIR + "/keywords.txt");
-            cfg.setKeywordsScore(2.0f);      // 越大越容易触发
-            cfg.setKeywordsThreshold(0.25f); // 越小越容易触发
+            cfg.setKeywordsScore(3.0f);
+            cfg.setKeywordsThreshold(0.30f);
             cfg.setMaxActivePaths(4);
             cfg.setNumTrailingBlanks(2);
 
             kws = new KeywordSpotter(getAssets(), cfg);
-            Log.i(TAG, "engine ready: " + encoder);
+            diag("engine ready: " + encoder);
             return true;
         } catch (Throwable t) {
-            Log.e(TAG, "initEngine failed", t);
+            diag("initEngine failed: " + t);
             return false;
         }
     }
@@ -203,73 +208,79 @@ public class WakeWordService extends Service {
     }
 
     // ------------------------------------------------------------------
-    // 录音 + 检测循环
+    // 监听
     // ------------------------------------------------------------------
 
     private void startListening() {
         if (listening) return;
+        if (ClickService.isInCall()) {
+            diag("通话中，拒绝监听");
+            return;
+        }
         if (!initEngine()) return;
 
-        audioRecord = createRecord();
-        if (audioRecord == null) {
-            Log.e(TAG, "没有可用的录音源，麦克风被拒绝");
+        AudioRecord ar = createRecord();
+        if (ar == null) {
+            diag("没有可用的录音源");
+            updateNotification("麦克风不可用，请检查权限");
             return;
         }
 
         try {
-            audioRecord.startRecording();
-            if (audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
-                Log.e(TAG, "startRecording 后状态异常: " + audioRecord.getRecordingState());
-                audioRecord.release();
-                audioRecord = null;
+            ar.startRecording();
+            if (ar.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                diag("startRecording 状态异常 " + ar.getRecordingState());
+                ar.release();
                 return;
             }
         } catch (Throwable t) {
-            Log.e(TAG, "启动录音失败", t);
+            diag("startRecording 异常 " + t);
+            try {
+                ar.release();
+            } catch (Throwable ignore) {
+            }
             return;
         }
 
+        audioRecord = ar;
         listening = true;
         updateNotification("正在等待你说「豆包豆包」");
-
         worker = new Thread(this::loop, "kws-worker");
         worker.start();
         diag("listening started");
     }
 
     /**
-     * 逐个尝试音频源。实测本机 VOICE_RECOGNITION 会被 AudioFlinger 拒绝
-     * （status: -1 / error -20），所以必须降级到 MIC / DEFAULT。
+     * 逐个尝试音频源。实测本机 VOICE_RECOGNITION 会被拒绝（status -1 / error -20），
+     * 所以从 MIC 开始，而不是从 VOICE_RECOGNITION 开始。
      */
     private AudioRecord createRecord() {
         int[] sources = new int[]{
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC,
                 MediaRecorder.AudioSource.DEFAULT,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
         };
-        String[] names = new String[]{"VOICE_RECOGNITION", "MIC", "DEFAULT", "VOICE_COMMUNICATION"};
+        String[] names = new String[]{"MIC", "DEFAULT", "VOICE_RECOGNITION", "VOICE_COMMUNICATION"};
 
         int minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) minBuf = SAMPLE_RATE * 2;
-        diag("minBufSize = " + minBuf);
 
         for (int i = 0; i < sources.length; i++) {
             AudioRecord ar = null;
             try {
-                ar = new AudioRecord(
-                        sources[i], SAMPLE_RATE,
+                ar = new AudioRecord(sources[i], SAMPLE_RATE,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
-                        minBuf * 4);   // 给足缓冲，避免 underrun
+                        minBuf * 4);
                 if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
                     diag("AudioRecord OK, source=" + names[i]);
                     return ar;
                 }
-                diag("AudioRecord 失败, source=" + names[i] + " state=" + ar.getState());
+                diag("AudioRecord 失败 source=" + names[i] + " state=" + ar.getState());
             } catch (Throwable t) {
-                Log.e(TAG, "AudioRecord 异常, source=" + names[i], t);
+                diag("AudioRecord 异常 source=" + names[i] + " " + t);
             }
             if (ar != null) {
                 try {
@@ -281,18 +292,40 @@ public class WakeWordService extends Service {
         return null;
     }
 
+    /** 只由工作线程或主线程在 loop 结束后调用；不会 join 自己 */
+    private void releaseRecorder() {
+        AudioRecord ar = audioRecord;
+        audioRecord = null;
+        if (ar == null) return;
+        try {
+            if (ar.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                ar.stop();
+            }
+        } catch (Throwable ignore) {
+        }
+        try {
+            ar.release();
+        } catch (Throwable ignore) {
+        }
+        diag("mic released");
+    }
+
     private void loop() {
         OnlineStream stream = null;
         short[] pcm = new short[1600];      // 100ms
         float[] samples = new float[pcm.length];
         long lastLevelLog = 0;
+        boolean detected = false;
+
         try {
             stream = kws.createStream("");
             while (listening) {
-                int n = audioRecord.read(pcm, 0, pcm.length);
+                AudioRecord ar = audioRecord;
+                if (ar == null) break;
+
+                int n = ar.read(pcm, 0, pcm.length);
                 if (n <= 0) continue;
 
-                // 每 5 秒记录一次音量电平，用来确认麦克风是否真的在采集
                 long now = System.currentTimeMillis();
                 if (now - lastLevelLog > 5000) {
                     lastLevelLog = now;
@@ -303,8 +336,7 @@ public class WakeWordService extends Service {
                         sum += (long) pcm[i] * pcm[i];
                         if (v > peak) peak = v;
                     }
-                    double rms = Math.sqrt((double) sum / n);
-                    diag("level rms=" + Math.round(rms) + " peak=" + peak);
+                    diag("level rms=" + Math.round(Math.sqrt((double) sum / n)) + " peak=" + peak);
                 }
 
                 for (int i = 0; i < n; i++) samples[i] = pcm[i] / 32768.0f;
@@ -319,12 +351,13 @@ public class WakeWordService extends Service {
                 if (keyword != null && !keyword.isEmpty()) {
                     diag("wake word detected: " + keyword);
                     kws.reset(stream);
-                    onWake();
+                    playDing();          // 立刻给反馈
+                    detected = true;
                     break;
                 }
             }
         } catch (Throwable t) {
-            Log.e(TAG, "loop error", t);
+            diag("loop error: " + t);
         } finally {
             if (stream != null) {
                 try {
@@ -332,55 +365,48 @@ public class WakeWordService extends Service {
                 } catch (Throwable ignore) {
                 }
             }
+            // 在 worker 线程自己身上释放录音，安全
+            releaseRecorder();
+            listening = false;
+        }
+
+        if (detected) {
+            // 等音频 HAL 真正收回输入通道，再拉起豆包
+            main.postDelayed(this::fireToDoubao, FIRE_DELAY_MS);
         }
     }
 
-    /** 停止监听并释放麦克风（会被 loop() 的 finally 兜底） */
+    private void fireToDoubao() {
+        diag("firing doubao");
+        updateNotification("已唤醒，正在打开豆包…");
+        MotionService.fire(this);
+    }
+
+    /** 停止监听（供 onDestroy 等外部调用） */
     private void stopListening() {
         listening = false;
         Thread t = worker;
         worker = null;
-        if (t != null) {
+        if (t != null && t != Thread.currentThread()) {
             try {
-                t.join(600);
+                t.join(800);
             } catch (InterruptedException ignore) {
             }
         }
-        if (audioRecord != null) {
-            try {
-                if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    audioRecord.stop();
-                }
-            } catch (Throwable ignore) {
-            }
-            try {
-                audioRecord.release();
-            } catch (Throwable ignore) {
-            }
-            audioRecord = null;
-        }
-        Log.i(TAG, "mic released");
+        releaseRecorder();
     }
 
     // ------------------------------------------------------------------
-    // 命中唤醒词
+    // 提示音
     // ------------------------------------------------------------------
 
-    private void onWake() {
-        playDing();                    // ① 立即给反馈，别让用户干等
-        stopListening();               // ② 让出麦克风
-        main.postDelayed(() -> MotionService.fire(this), 300);  // ③ 交给豆包
-        updateNotification("已唤醒，正在打开豆包…");
-    }
-
-    /** 唤醒提示音，用系统 ToneGenerator 合成，不需要任何音频资源文件 */
     private void playDing() {
         try {
             final ToneGenerator tg = new ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 90);
             tg.startTone(ToneGenerator.TONE_PROP_BEEP, 130);
             main.postDelayed(tg::release, 500);
         } catch (Throwable t) {
-            Log.w(TAG, "ding failed", t);
+            diag("ding failed: " + t);
         }
     }
 

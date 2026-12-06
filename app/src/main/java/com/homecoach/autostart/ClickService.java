@@ -56,7 +56,12 @@ public class ClickService extends AccessibilityService {
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private long armedUntil = 0;
-    private boolean inCall = false;
+    /** 豆包是否正处于语音通话界面。static：WakeWordService 也要查这个状态 */
+    private static volatile boolean inCall = false;
+
+    public static boolean isInCall() {
+        return inCall;
+    }
 
     // ------------------------------------------------------------------
     // 对外接口
@@ -153,7 +158,7 @@ public class ClickService extends AccessibilityService {
                 inCall = true;
             } else if (inCall) {
                 inCall = false;
-                Log.i(TAG, "call ended -> resume wake word");
+                Log.w(TAG, "call ended -> resume wake word");
                 WakeWordService.resume(getApplicationContext());
             }
         }
