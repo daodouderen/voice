@@ -11,13 +11,23 @@ android {
         minSdk 21
         // 故意锁定 27：设备是 Android 8.1，targetSdk 27 可保持旧版后台/前台服务行为
         targetSdk 27
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "2.0"
+
+        // 只打包真机 ABI（骁龙 710 = arm64-v8a），否则会把四种架构的 so 全塞进去
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
     }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    // onnx 模型体积大，不压缩，加快 AssetManager 读取
+    androidResources {
+        noCompress 'onnx'
     }
 
     buildTypes {
@@ -27,8 +37,15 @@ android {
     }
 }
 
-// 唯一的第三方依赖：离线唤醒词引擎（Android 5.0+，体积约 1MB）
-// 如改用开源的 sherpa-onnx KWS，删掉这一行即可，其余代码不变。
 dependencies {
-    implementation 'ai.picovoice:porcupine-android:3.0.2'
+    // 本地 AAR，由 CI 在构建前下载到 app/libs/（见 .github/workflows/android.yml）
+    // 本地用 Android Studio 构建时，需手动下载一次：
+    //   https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar
+    // 存成 app/libs/sherpa-onnx.aar
+    implementation files('libs/sherpa-onnx.aar')
+
+    // AAR 里的类是用 Kotlin 写的（data class / Intrinsics），
+    // 本地 aar 不携带 pom 依赖信息，所以必须手动补上 kotlin 标准库，
+    // 否则运行时会 NoClassDefFoundError: kotlin/jvm/internal/Intrinsics
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.22'
 }

@@ -6,25 +6,37 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.media.ToneGenerator;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 
-import ai.picovoice.porcupine.PorcupineException;
-import ai.picovoice.porcupine.PorcupineManager;
-import ai.picovoice.porcupine.PorcupineManagerCallback;
+import com.k2fsa.sherpa.onnx.FeatureConfig;
+import com.k2fsa.sherpa.onnx.KeywordSpotter;
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig;
+import com.k2fsa.sherpa.onnx.KeywordSpotterResult;
+import com.k2fsa.sherpa.onnx.OnlineModelConfig;
+import com.k2fsa.sherpa.onnx.OnlineStream;
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig;
 
 /**
- * 唤醒词常驻监听。
+ * 唤醒词常驻监听（sherpa-onnx 离线 KWS，无需任何账号）。
  *
  * 状态机：
- *   IDLE(监听中) --命中"豆包豆包"--> RELEASING(让出麦克风) --> 启动豆包 + 点击通话
- *   CALL(通话中, 麦克风归豆包) --挂断/离开通话页--> IDLE(重新监听)
+ *   IDLE(监听中) --命中「豆包豆包」--> 播放提示音 + 释放麦克风 --> 启动豆包 + 点击通话
+ *   CALL(通话中) --挂断/离开通话页--> IDLE(重新监听)
  *
- * 关键点：命中后必须先 stopListening() 让出麦克风，再启动豆包，
- * 否则豆包会拿到一个仍被占用的录音通道，表现为"听不到你说话"。
+ * 关键：命中后必须先停掉 AudioRecord 让出麦克风，再启动豆包，
+ * 否则豆包会拿到一个仍被占用的录音通道，表现为「它听不到你说话」。
+ *
+ * 模型目录（assets/kws/）由 CI 下载解压，仓库里只提交 keywords.txt：
+ *   encoder-*.onnx / decoder-*.onnx / joiner-*.onnx / tokens.txt / keywords.txt
+ * 文件名按前缀匹配，所以模型换版本也不用改代码。
  */
 public class WakeWordService extends Service {
 
@@ -32,20 +44,17 @@ public class WakeWordService extends Service {
     private static final String CH_ID = "wake_channel";
     private static final int NOTIF_ID = 1002;
 
-    /** 在 Picovoice Console 申请的 AccessKey */
-    private static final String ACCESS_KEY = "YOUR_PICOVOICE_ACCESS_KEY";
-
-    /** assets 目录下由 Console 训练出的中文唤醒词模型 */
-    private static final String KEYWORD_ASSET = "doubao_doubao_zh.ppn";
-    /** 中文通用模型，Porcupine 3.x 需要显式指定 */
-    private static final String MODEL_ASSET = "porcupine_params_zh.pv";
-    private static final float SENSITIVITY = 0.55f;
+    private static final int SAMPLE_RATE = 16000;
+    private static final String ASSET_DIR = "kws";
 
     private static volatile WakeWordService sInstance;
 
-    private PorcupineManager manager;
-    private boolean listening = false;
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    private KeywordSpotter kws;
+    private AudioRecord audioRecord;
+    private Thread worker;
+    private volatile boolean listening = false;
 
     @Override
     public void onCreate() {
@@ -63,6 +72,7 @@ public class WakeWordService extends Service {
 
     @Override
     public void onDestroy() {
+        stopListening();
         releaseEngine();
         sInstance = null;
         super.onDestroy();
@@ -77,7 +87,7 @@ public class WakeWordService extends Service {
     // 对外接口
     // ------------------------------------------------------------------
 
-    /** 通话结束、回到主界面后调用，重新拿回麦克风 */
+    /** 通话结束后调用，重新拿回麦克风 */
     public static void resume(Context ctx) {
         WakeWordService s = sInstance;
         if (s != null) {
@@ -91,104 +101,198 @@ public class WakeWordService extends Service {
     }
 
     // ------------------------------------------------------------------
-    // 引擎
+    // 引擎初始化
     // ------------------------------------------------------------------
 
-    private void startListening() {
-        if (listening) return;
-        if (manager == null && !initEngine()) return;
-        try {
-            manager.start();
-            listening = true;
-            updateNotification("正在等待你说「豆包豆包」");
-            Log.i(TAG, "listening");
-        } catch (PorcupineException e) {
-            Log.e(TAG, "start failed", e);
-        }
-    }
-
-    private void stopListening() {
-        if (!listening || manager == null) return;
-        try {
-            // 这一步会释放内部的 AudioRecord，麦克风还给系统
-            manager.stop();
-        } catch (PorcupineException e) {
-            Log.e(TAG, "stop failed", e);
-        }
-        listening = false;
-        Log.i(TAG, "mic released");
-    }
-
     private boolean initEngine() {
-        if (!assetsReady()) {
-            Log.e(TAG, "缺少 assets：" + KEYWORD_ASSET + " / " + MODEL_ASSET
-                    + "，请按 README 从 Picovoice Console 训练并放入 app/src/main/assets/");
-            return false;
-        }
+        if (kws != null) return true;
         try {
-            manager = new PorcupineManager.Builder()
-                    .setAccessKey(ACCESS_KEY)
-                    .setModelPath(MODEL_ASSET)
-                    .setKeywordPath(KEYWORD_ASSET)
-                    .setSensitivity(SENSITIVITY)
-                    .build(this, callback);
-            return true;
-        } catch (PorcupineException e) {
-            Log.e(TAG, "init failed", e);
-            return false;
-        }
-    }
+            String[] files = getAssets().list(ASSET_DIR);
+            if (files == null || files.length == 0) {
+                Log.e(TAG, "assets/" + ASSET_DIR + " 为空，模型没被打进 APK");
+                return false;
+            }
 
-    /** 检查唤醒词模型文件是否已放进 assets，避免运行期出现莫名其妙的静默失败 */
-    private boolean assetsReady() {
-        try {
-            java.util.List<String> files = java.util.Arrays.asList(getAssets().list(""));
-            return files.contains(KEYWORD_ASSET) && files.contains(MODEL_ASSET);
+            String encoder = null, decoder = null, joiner = null, tokens = null;
+            for (String f : files) {
+                String n = f.toLowerCase();
+                if (n.equals("tokens.txt")) tokens = f;
+                else if (n.endsWith(".onnx")) {
+                    if (n.contains("encoder")) encoder = f;
+                    else if (n.contains("decoder")) decoder = f;
+                    else if (n.contains("joiner")) joiner = f;
+                }
+            }
+            if (encoder == null || decoder == null || joiner == null || tokens == null) {
+                Log.e(TAG, "模型文件不全: enc=" + encoder + " dec=" + decoder
+                        + " joi=" + joiner + " tok=" + tokens);
+                return false;
+            }
+
+            FeatureConfig feat = new FeatureConfig();
+            feat.setSampleRate(SAMPLE_RATE);
+            feat.setFeatureDim(80);
+
+            OnlineTransducerModelConfig tr = new OnlineTransducerModelConfig();
+            tr.setEncoder(ASSET_DIR + "/" + encoder);
+            tr.setDecoder(ASSET_DIR + "/" + decoder);
+            tr.setJoiner(ASSET_DIR + "/" + joiner);
+
+            OnlineModelConfig model = new OnlineModelConfig();
+            model.setTransducer(tr);
+            model.setTokens(ASSET_DIR + "/" + tokens);
+            model.setNumThreads(1);
+            model.setProvider("cpu");
+            model.setModelType("zipformer2");
+
+            KeywordSpotterConfig cfg = new KeywordSpotterConfig();
+            cfg.setFeatConfig(feat);
+            cfg.setModelConfig(model);
+            cfg.setKeywordsFile(ASSET_DIR + "/keywords.txt");
+            cfg.setKeywordsScore(2.0f);      // 越大越容易触发
+            cfg.setKeywordsThreshold(0.25f); // 越小越容易触发
+            cfg.setMaxActivePaths(4);
+            cfg.setNumTrailingBlanks(2);
+
+            kws = new KeywordSpotter(getAssets(), cfg);
+            Log.i(TAG, "engine ready: " + encoder);
+            return true;
         } catch (Throwable t) {
+            Log.e(TAG, "initEngine failed", t);
             return false;
         }
     }
 
     private void releaseEngine() {
-        if (manager != null) {
+        if (kws != null) {
             try {
-                manager.delete();
-            } catch (Exception ignore) {
+                kws.release();
+            } catch (Throwable ignore) {
             }
-            manager = null;
+            kws = null;
         }
-        listening = false;
     }
 
-    private final PorcupineManagerCallback callback = new PorcupineManagerCallback() {
-        @Override
-        public void invoke(int keywordIndex) {
-            Log.i(TAG, "wake word detected");
-            onWakeWord();
-        }
-    };
+    // ------------------------------------------------------------------
+    // 录音 + 检测循环
+    // ------------------------------------------------------------------
 
-    private void onWakeWord() {
-        // ① 先给用户一个"听到了"的即时反馈（否则 2-4 秒静默会让人以为没反应）
-        playDing();
-        // ② 让出麦克风，再启动豆包——顺序不能反
-        stopListening();
-        // ③ 给系统几百毫秒真正释放录音通道，再交给豆包
-        main.postDelayed(() -> MotionService.fire(this), 250);
+    private void startListening() {
+        if (listening) return;
+        if (!initEngine()) return;
+
+        int minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) minBuf = SAMPLE_RATE;
+
+        try {
+            audioRecord = new AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2);
+            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioRecord 初始化失败（麦克风被占用？）");
+                audioRecord.release();
+                audioRecord = null;
+                return;
+            }
+            audioRecord.startRecording();
+        } catch (Throwable t) {
+            Log.e(TAG, "启动录音失败", t);
+            return;
+        }
+
+        listening = true;
+        updateNotification("正在等待你说「豆包豆包」");
+
+        worker = new Thread(this::loop, "kws-worker");
+        worker.start();
+        Log.i(TAG, "listening started");
+    }
+
+    private void loop() {
+        OnlineStream stream = null;
+        short[] pcm = new short[1600];      // 100ms
+        float[] samples = new float[pcm.length];
+        try {
+            stream = kws.createStream("");
+            while (listening) {
+                int n = audioRecord.read(pcm, 0, pcm.length);
+                if (n <= 0) continue;
+
+                for (int i = 0; i < n; i++) samples[i] = pcm[i] / 32768.0f;
+                stream.acceptWaveform(samples, SAMPLE_RATE);
+
+                while (listening && kws.isReady(stream)) {
+                    kws.decode(stream);
+                }
+
+                KeywordSpotterResult r = kws.getResult(stream);
+                String keyword = (r == null) ? null : r.getKeyword();
+                if (keyword != null && !keyword.isEmpty()) {
+                    Log.i(TAG, "wake word detected: " + keyword);
+                    kws.reset(stream);
+                    onWake();
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "loop error", t);
+        } finally {
+            if (stream != null) {
+                try {
+                    stream.release();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+    }
+
+    /** 停止监听并释放麦克风（会被 loop() 的 finally 兜底） */
+    private void stopListening() {
+        listening = false;
+        Thread t = worker;
+        worker = null;
+        if (t != null) {
+            try {
+                t.join(600);
+            } catch (InterruptedException ignore) {
+            }
+        }
+        if (audioRecord != null) {
+            try {
+                if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    audioRecord.stop();
+                }
+            } catch (Throwable ignore) {
+            }
+            try {
+                audioRecord.release();
+            } catch (Throwable ignore) {
+            }
+            audioRecord = null;
+        }
+        Log.i(TAG, "mic released");
+    }
+
+    // ------------------------------------------------------------------
+    // 命中唤醒词
+    // ------------------------------------------------------------------
+
+    private void onWake() {
+        playDing();                    // ① 立即给反馈，别让用户干等
+        stopListening();               // ② 让出麦克风
+        main.postDelayed(() -> MotionService.fire(this), 300);  // ③ 交给豆包
         updateNotification("已唤醒，正在打开豆包…");
     }
 
-    /**
-     * 唤醒提示音。
-     * 不占用任何音频资源文件，用系统 ToneGenerator 合成一个短促的「叮」。
-     * 走 STREAM_MUSIC，所以请把这台手机的通话音量调到能听清的位置。
-     */
+    /** 唤醒提示音，用系统 ToneGenerator 合成，不需要任何音频资源文件 */
     private void playDing() {
         try {
-            final android.media.ToneGenerator tg =
-                    new android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 90);
-            tg.startTone(android.media.ToneGenerator.TONE_PROP_BEEP, 130);
-            // 130ms 的提示音结束后再释放，避免把声音掐断
+            final ToneGenerator tg = new ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 90);
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 130);
             main.postDelayed(tg::release, 500);
         } catch (Throwable t) {
             Log.w(TAG, "ding failed", t);
@@ -198,6 +302,7 @@ public class WakeWordService extends Service {
     // ------------------------------------------------------------------
     // 通知
     // ------------------------------------------------------------------
+
     private void createChannel() {
         if (Build.VERSION.SDK_INT < 26) return;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);

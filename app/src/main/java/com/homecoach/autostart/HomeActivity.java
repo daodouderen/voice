@@ -62,6 +62,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        ClickService.ensureEnabled(this);   // 每次回桌面都检查一次
         handler.removeCallbacks(tick);
         handler.post(tick);
         refreshState();

@@ -60,6 +60,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        ClickService.ensureEnabled(this);   // 被强杀后自动恢复无障碍
         refresh();
     }
 

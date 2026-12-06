@@ -16,7 +16,9 @@ public class BootReceiver extends BroadcastReceiver {
         if (!Intent.ACTION_BOOT_COMPLETED.equals(action)
                 && !"android.intent.action.QUICKBOOT_POWERON".equals(action)) return;
 
-        Log.i("BootReceiver", "boot completed, starting WakeWordService");
+        Log.i("BootReceiver", "boot completed, restoring accessibility + starting service");
+        ClickService.ensureEnabled(context);
+
         Intent svc = new Intent(context, WakeWordService.class);
         if (Build.VERSION.SDK_INT >= 26) {
             context.startForegroundService(svc);

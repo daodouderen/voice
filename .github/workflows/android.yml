@@ -21,6 +21,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 每次 runner 都是全新虚拟机，Gradle 会重新生成 debug 签名 -> 两次构建签名不同
+      # -> 只能卸载重装，权限和无障碍配置全部丢失。
+      # 用 cache 固定住这个 keystore，以后所有构建签名一致，可以直接覆盖安装。
+      - name: Cache debug keystore（固定签名，保证可覆盖安装）
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+
+      - name: Fetch sherpa-onnx AAR + KWS model
+        run: |
+          mkdir -p app/libs app/src/main/assets/kws
+          curl -fL --retry 3 -o app/libs/sherpa-onnx.aar \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-2.0.3.aar
+          curl -fL --retry 3 -o /tmp/kws.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01-mobile.tar.bz2
+          mkdir -p /tmp/kws && tar -xjf /tmp/kws.tar.bz2 -C /tmp/kws
+          find /tmp/kws -name '*.onnx' -exec cp -v {} app/src/main/assets/kws/ \;
+          find /tmp/kws -name 'tokens.txt' -exec cp -v {} app/src/main/assets/kws/ \;
+          echo "--- libs ---" && ls -lh app/libs/
+          echo "--- assets/kws ---" && ls -lh app/src/main/assets/kws/
+          echo "--- 模型自带的 keywords.txt（用于核对拼音 token 格式）---"
+          cat $(find /tmp/kws -name 'keywords.txt' | head -1) || true
+          echo "--- 我们使用的 keywords.txt ---"
+          cat app/src/main/assets/kws/keywords.txt
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -36,7 +62,11 @@ jobs:
             ls -la
             exit 1
           fi
-          echo "OK: settings.gradle 在仓库根目录"
+          if [ ! -f app/src/main/assets/kws/keywords.txt ]; then
+            echo "::error::缺少 app/src/main/assets/kws/keywords.txt（唤醒词定义）"
+            exit 1
+          fi
+          echo "OK: settings.gradle 在仓库根目录，keywords.txt 存在"
 
       - name: Show preinstalled Android SDK
         run: |

@@ -2,10 +2,12 @@ package com.homecoach.autostart;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.content.ContentResolver;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -75,6 +77,38 @@ public class ClickService extends AccessibilityService {
 
     public static boolean isConnected() {
         return sInstance != null;
+    }
+
+    /**
+     * 自愈：如果无障碍服务被系统清空，重新写回设置。
+     *
+     * 实测：`am force-stop`（强杀）会把 enabled_accessibility_services 清空、
+     * accessibility_enabled 置 0；而普通的内存回收不会。
+     * 所以只能在被强杀后由「下次启动」来恢复。
+     *
+     * 需要 android.permission.WRITE_SECURE_SETTINGS（signature|development，
+     * 可通过 adb 授权）：
+     *   adb shell pm grant com.homecoach.autostart android.permission.WRITE_SECURE_SETTINGS
+     */
+    public static void ensureEnabled(android.content.Context ctx) {
+        try {
+            String mine = ctx.getPackageName() + "/" + ClickService.class.getName();
+            ContentResolver cr = ctx.getContentResolver();
+            String cur = Settings.Secure.getString(
+                    cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            boolean on = Settings.Secure.getInt(
+                    cr, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1;
+
+            if (on && cur != null && cur.contains(mine)) return;
+
+            String next = (cur == null || cur.isEmpty()) ? mine : cur + ":" + mine;
+            Settings.Secure.putString(
+                    cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, next);
+            Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+            Log.i(TAG, "accessibility auto-restored -> " + next);
+        } catch (Throwable t) {
+            Log.e(TAG, "ensureEnabled 失败（多半是没授予 WRITE_SECURE_SETTINGS）", t);
+        }
     }
 
     @Override
