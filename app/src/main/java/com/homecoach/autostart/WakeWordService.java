@@ -181,24 +181,20 @@ public class WakeWordService extends Service {
         if (listening) return;
         if (!initEngine()) return;
 
-        int minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        if (minBuf <= 0) minBuf = SAMPLE_RATE;
+        audioRecord = createRecord();
+        if (audioRecord == null) {
+            Log.e(TAG, "没有可用的录音源，麦克风被拒绝");
+            return;
+        }
 
         try {
-            audioRecord = new AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2);
-            if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord 初始化失败（麦克风被占用？）");
+            audioRecord.startRecording();
+            if (audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                Log.e(TAG, "startRecording 后状态异常: " + audioRecord.getRecordingState());
                 audioRecord.release();
                 audioRecord = null;
                 return;
             }
-            audioRecord.startRecording();
         } catch (Throwable t) {
             Log.e(TAG, "启动录音失败", t);
             return;
@@ -212,15 +208,75 @@ public class WakeWordService extends Service {
         Log.i(TAG, "listening started");
     }
 
+    /**
+     * 逐个尝试音频源。实测本机 VOICE_RECOGNITION 会被 AudioFlinger 拒绝
+     * （status: -1 / error -20），所以必须降级到 MIC / DEFAULT。
+     */
+    private AudioRecord createRecord() {
+        int[] sources = new int[]{
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.DEFAULT,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+        };
+        String[] names = new String[]{"VOICE_RECOGNITION", "MIC", "DEFAULT", "VOICE_COMMUNICATION"};
+
+        int minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) minBuf = SAMPLE_RATE * 2;
+        Log.i(TAG, "minBufSize = " + minBuf);
+
+        for (int i = 0; i < sources.length; i++) {
+            AudioRecord ar = null;
+            try {
+                ar = new AudioRecord(
+                        sources[i], SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 4);   // 给足缓冲，避免 underrun
+                if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "AudioRecord OK, source=" + names[i]);
+                    return ar;
+                }
+                Log.e(TAG, "AudioRecord 失败, source=" + names[i] + " state=" + ar.getState());
+            } catch (Throwable t) {
+                Log.e(TAG, "AudioRecord 异常, source=" + names[i], t);
+            }
+            if (ar != null) {
+                try {
+                    ar.release();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+        return null;
+    }
+
     private void loop() {
         OnlineStream stream = null;
         short[] pcm = new short[1600];      // 100ms
         float[] samples = new float[pcm.length];
+        long lastLevelLog = 0;
         try {
             stream = kws.createStream("");
             while (listening) {
                 int n = audioRecord.read(pcm, 0, pcm.length);
                 if (n <= 0) continue;
+
+                // 每秒打印一次音量电平，用来确认麦克风是否真的在采集
+                long now = System.currentTimeMillis();
+                if (now - lastLevelLog > 1000) {
+                    lastLevelLog = now;
+                    long sum = 0;
+                    int peak = 0;
+                    for (int i = 0; i < n; i++) {
+                        int v = Math.abs(pcm[i]);
+                        sum += (long) pcm[i] * pcm[i];
+                        if (v > peak) peak = v;
+                    }
+                    double rms = Math.sqrt((double) sum / n);
+                    Log.i(TAG, "level rms=" + Math.round(rms) + " peak=" + peak);
+                }
 
                 for (int i = 0; i < n; i++) samples[i] = pcm[i] / 32768.0f;
                 stream.acceptWaveform(samples, SAMPLE_RATE);
