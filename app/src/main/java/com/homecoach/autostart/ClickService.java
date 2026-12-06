@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -12,17 +14,21 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import java.util.List;
 
 /**
- * 无障碍服务，承担三件事：
- *   1. 点击豆包的「打电话」按钮（跨 App 点击，免 root 的唯一合法通道）
- *   2. 以「音量上键」作为唤醒词的物理兜底
- *   3. 监听通话界面是否结束，通知 WakeWordService 重新拿回麦克风
+ * 无障碍服务。职责：
+ *   1. 唤醒后点豆包的「打电话」按钮
+ *   2. 音量上键作为物理兜底触发
+ *   3. 监听通话结束，通知 WakeWordService 重新监听
  *
- * 已实测确认的豆包节点（16.0.0 / 360 N7 Pro / Android 8.1）：
- *   real_time_call_ic_container : FrameLayout, clickable=true, bounds=[814,94][936,216]
- *   real_time_call              : ImageView,   clickable=false, content-desc="打电话"
- *   底部动作栏                    : ViewGroup,   clickable=true, content-desc="打电话"
+ * 关于点击方式（踩过的坑）：
+ *   豆包的 real_time_call_ic_container 是自定义 FrameLayout，
+ *   虽然 clickable=true，但 performAction(ACTION_CLICK) 实测返回 false。
+ *   真正有效的是「派发一次真实触摸」，所以走 dispatchGesture()。
+ *   两条路径：
+ *     A. 找到节点 -> 用节点中心坐标点击（自适应，改版也不怕）
+ *     B. 10 秒内没找到节点 -> 直接点固定坐标 (875,155) 兜底
  *
- * 注意：RealtimeCallActivity 是 not exported，只能靠点击进入，不能 am start。
+ * 已实测节点（豆包 16.0.0 / 360 N7 Pro / 1080x2160）：
+ *   com.larus.nova:id/real_time_call_ic_container  clickable=true  [814,94][936,216]
  */
 public class ClickService extends AccessibilityService {
 
@@ -36,19 +42,35 @@ public class ClickService extends AccessibilityService {
             "com.larus.nova:id/real_time_call"
     };
 
+    /** 右上角「打电话」图标的中心点（本机 1080x2160 实测），仅作兜底 */
+    private static final int FIXED_X = 875;
+    private static final int FIXED_Y = 155;
+
+    /** 武装后等多久还没找到节点，就用固定坐标兜底 */
+    private static final long FALLBACK_DELAY_MS = 10000;
+
     private static volatile ClickService sInstance;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
 
     private long armedUntil = 0;
     private boolean inCall = false;
 
+    // ------------------------------------------------------------------
+    // 对外接口
+    // ------------------------------------------------------------------
+
+    /** 由 MotionService / WakeWordService 调用：在 durationMs 内尝试点「打电话」 */
     public static void arm(long durationMs) {
         ClickService s = sInstance;
-        if (s != null) {
-            s.armedUntil = System.currentTimeMillis() + durationMs;
-            Log.i(TAG, "armed for " + durationMs + "ms");
-        } else {
+        if (s == null) {
             Log.w(TAG, "arm ignored: accessibility service not connected");
+            return;
         }
+        s.armedUntil = System.currentTimeMillis() + durationMs;
+        s.main.removeCallbacks(s.fallbackTap);
+        s.main.postDelayed(s.fallbackTap, FALLBACK_DELAY_MS);
+        Log.i(TAG, "armed for " + durationMs + "ms");
     }
 
     public static boolean isConnected() {
@@ -59,18 +81,18 @@ public class ClickService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         sInstance = this;
-        Log.i(TAG, "connected");
+        Log.i(TAG, "connected, capabilities ready");
     }
 
     @Override
     public boolean onUnbind(android.content.Intent intent) {
         sInstance = null;
+        main.removeCallbacks(fallbackTap);
         return super.onUnbind(intent);
     }
 
     // ------------------------------------------------------------------
-    // 物理按键兜底：喊不出来就按音量上键
-    // 需要在 accessibility_config.xml 里开 canRequestFilterKeyEvents
+    // 物理按键兜底：音量上键
     // ------------------------------------------------------------------
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
@@ -84,14 +106,16 @@ public class ClickService extends AccessibilityService {
         return false;
     }
 
+    // ------------------------------------------------------------------
+    // 主逻辑
+    // ------------------------------------------------------------------
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // ---- 1. 跟踪通话界面，用于恢复唤醒词监听 ----
+        // 1. 跟踪通话界面，用于恢复唤醒词监听
         if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             CharSequence cs = event.getClassName();
             String cls = (cs == null) ? "" : cs.toString();
-            boolean nowInCall = cls.contains(CALL_ACTIVITY);
-            if (nowInCall) {
+            if (cls.contains(CALL_ACTIVITY)) {
                 inCall = true;
             } else if (inCall) {
                 inCall = false;
@@ -100,7 +124,7 @@ public class ClickService extends AccessibilityService {
             }
         }
 
-        // ---- 2. 点击「打电话」----
+        // 2. 尝试点击「打电话」
         if (System.currentTimeMillis() > armedUntil) return;
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
@@ -114,40 +138,59 @@ public class ClickService extends AccessibilityService {
         if (node == null) node = findByDesc(root, "打电话");
         if (node == null) return;
 
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.width() <= 0 || r.height() <= 0) return;
+
+        Log.i(TAG, "found call button at " + r.centerX() + "," + r.centerY()
+                + " clickable=" + node.isClickable());
+
+        // 先试标准无障碍点击（有些控件这条更快）
         AccessibilityNodeInfo clickable = node;
         for (int i = 0; i < 4 && clickable != null && !clickable.isClickable(); i++) {
             clickable = clickable.getParent();
         }
-        if (clickable == null) clickable = node;
-
-        // 路径一：标准无障碍点击
-        if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            armedUntil = 0;
-            Log.i(TAG, "clicked via ACTION_CLICK (" + clickable.getClassName() + ")");
+        if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            Log.i(TAG, "clicked via ACTION_CLICK");
+            disarm();
             return;
         }
 
-        // 路径二：实测豆包的 real_time_call_ic_container 是自定义 FrameLayout，
-        // 声明 clickable=true 但 performAction(ACTION_CLICK) 返回 false。
-        // 退回手势点击——在节点中心派发一次真实触摸，等价于用手指点。
-        Log.w(TAG, "ACTION_CLICK returned false, fallback to dispatchGesture");
-        if (tapByGesture(node)) {
-            armedUntil = 0;
-            Log.i(TAG, "clicked via dispatchGesture at " + boundsOf(node));
+        // 豆包不认 ACTION_CLICK，改用真实触摸手势
+        Log.w(TAG, "ACTION_CLICK rejected, dispatching touch gesture");
+        if (tapAt(r.centerX(), r.centerY())) {
+            Log.i(TAG, "clicked via dispatchGesture");
+            disarm();
         } else {
-            Log.e(TAG, "dispatchGesture also failed");
+            Log.e(TAG, "dispatchGesture failed");
         }
     }
 
-    /** 在节点中心派发一次 60ms 的单击手势 */
-    private boolean tapByGesture(AccessibilityNodeInfo node) {
-        try {
-            Rect r = new Rect();
-            node.getBoundsInScreen(r);
-            if (r.width() <= 0 || r.height() <= 0) return false;
+    /** 10 秒兜底：还没点到就直接按固定坐标点一次 */
+    private final Runnable fallbackTap = new Runnable() {
+        @Override
+        public void run() {
+            if (System.currentTimeMillis() > armedUntil) return; // 已经点到了
+            Log.w(TAG, "no node within " + FALLBACK_DELAY_MS + "ms, tap fixed coordinate");
+            if (tapAt(FIXED_X, FIXED_Y)) {
+                Log.i(TAG, "fallback click at " + FIXED_X + "," + FIXED_Y);
+            } else {
+                Log.e(TAG, "fallback click failed");
+            }
+            disarm();
+        }
+    };
 
+    private void disarm() {
+        armedUntil = 0;
+        main.removeCallbacks(fallbackTap);
+    }
+
+    /** 在 (x,y) 派发一次 60ms 的单击手势，等价于手指点一下 */
+    private boolean tapAt(int x, int y) {
+        try {
             Path path = new Path();
-            path.moveTo(r.centerX(), r.centerY());
+            path.moveTo(x, y);
             GestureDescription.StrokeDescription stroke =
                     new GestureDescription.StrokeDescription(path, 0, 60);
             GestureDescription gesture = new GestureDescription.Builder()
@@ -155,15 +198,9 @@ public class ClickService extends AccessibilityService {
                     .build();
             return dispatchGesture(gesture, null, null);
         } catch (Throwable t) {
-            Log.e(TAG, "tapByGesture error", t);
+            Log.e(TAG, "tapAt error", t);
             return false;
         }
-    }
-
-    private String boundsOf(AccessibilityNodeInfo node) {
-        Rect r = new Rect();
-        node.getBoundsInScreen(r);
-        return r.centerX() + "," + r.centerY();
     }
 
     private AccessibilityNodeInfo findByViewId(AccessibilityNodeInfo root, String viewId) {
