@@ -58,6 +58,14 @@ public class WakeWordService extends Service {
     private volatile AudioRecord audioRecord;
     private Thread worker;
     private volatile boolean listening = false;
+    /**
+     * "发射窗口"：命中唤醒词后的一段时间内，禁止重新开始监听。
+     * 因为豆包从启动到真正拿到麦克风要 4-6 秒，这段时间里
+     * 看门狗会看到"没在监听 + 还没进通话"，就急着重启监听，把麦克风抢回去，
+     * 结果豆包进了通话却一个字都听不到。
+     */
+    private volatile long suppressUntil = 0;
+    private static final long FIRE_SUPPRESS_MS = 30000;
 
     @Override
     public void onCreate() {
@@ -130,6 +138,7 @@ public class WakeWordService extends Service {
     public static void resume(Context ctx) {
         WakeWordService s = sInstance;
         if (s != null) {
+            s.suppressUntil = 0;   // 通话都结束了，发射窗口作废
             s.main.postDelayed(s::startListening, 1500);
         }
     }
@@ -244,6 +253,10 @@ public class WakeWordService extends Service {
 
     private void startListening() {
         if (listening) return;
+        if (System.currentTimeMillis() < suppressUntil) {
+            diag("发射窗口内，跳过监听（等豆包先拿麦克风）");
+            return;
+        }
         if (ClickService.isInCall()) {
             diag("通话中，拒绝监听");
             return;
@@ -408,7 +421,9 @@ public class WakeWordService extends Service {
     }
 
     private void fireToDoubao() {
-        diag("firing doubao");
+        // 30 秒内禁止恢复监听，给豆包足够时间启动并抢到麦克风
+        suppressUntil = System.currentTimeMillis() + FIRE_SUPPRESS_MS;
+        diag("firing doubao（30 秒内不恢复监听）");
         updateNotification("已唤醒，正在打开豆包…");
         MotionService.fire(this);
     }

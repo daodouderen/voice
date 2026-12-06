@@ -209,7 +209,8 @@ public class MotionService extends Service implements Camera.PreviewCallback {
             wl.acquire(20000);
 
             // 先武装点击服务，再启动豆包，避免时序竞争
-            ClickService.arm(15000);
+            // 25 秒：豆包冷启动要 4-6 秒，重试要持续到稳定为止
+            ClickService.arm(25000);
 
             Intent i = ctx.getPackageManager().getLaunchIntentForPackage("com.larus.nova");
             if (i != null) {

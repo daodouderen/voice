@@ -56,8 +56,13 @@ public class ClickService extends AccessibilityService {
     /** 按压 Home 离开通话界面后，隔多久自动挂断 */
     private static final long LEAVE_HANGUP_MS = 2000L;
 
-    /** 重试节奏：0 / 900 / 1800 / 2700 / 3600 ms 各试一次 */
-    private static final long[] ATTEMPT_DELAYS = {0, 900, 1800, 2700, 3600};
+    /**
+     * 点击重试节奏。豆包冷启动要 4-6 秒才出现通话图标，
+     * 所以窗口必须拉到 15 秒以上，早期几次基本是打在加载页上的。
+     */
+    private static final long[] ATTEMPT_DELAYS = {
+            0, 800, 1600, 2500, 3500, 5000, 7000, 9000, 12000, 15000
+    };
 
     private static volatile ClickService sInstance;
 
@@ -259,6 +264,24 @@ public class ClickService extends AccessibilityService {
         }
     }
 
+    /** 点击过程也写文件，否则出问题时完全抓瞎（360 OS 只放行 W/E 日志） */
+    private void diag(String msg) {
+        Log.w(TAG, msg);
+        try {
+            java.io.File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            if (!dir.exists()) dir.mkdirs();
+            java.io.File f = new java.io.File(dir, "click.txt");
+            if (f.exists() && f.length() > 64 * 1024) f.delete();
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true);
+            String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            fos.write((ts + "  " + msg + "\n").getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable ignore) {
+        }
+    }
+
     private final Runnable retry = new Runnable() {
         @Override
         public void run() {
@@ -293,6 +316,9 @@ public class ClickService extends AccessibilityService {
                 if (r.width() <= 0 || r.height() <= 0) return;
 
                 Log.w(TAG, "attempt#" + attemptIndex + " tap "
+                        + r.centerX() + "," + r.centerY()
+                        + " via " + (useTop ? "top" : "bottom"));
+                diag("attempt#" + attemptIndex + " tap "
                         + r.centerX() + "," + r.centerY()
                         + " via " + (useTop ? "top" : "bottom"));
 
