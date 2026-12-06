@@ -298,6 +298,34 @@ public class ClickService extends AccessibilityService {
     // 事件
     // ------------------------------------------------------------------
 
+    /**
+     * 360 桌面的广告/推广 Activity 特征。
+     * 这些是 launcher3 内部的组件（com.bricks.scene 系列），
+     * 不能单独卸载，但只要一出现就按返回键秒掉它。
+     *   SceneInsertDialogActivity        —— "场景推荐"广告弹窗
+     *   CleanBackgroundProcessActivity1  —— "手机加速/清理后台"页面
+     */
+    private static final String[] AD_MARKERS = {
+            "com.bricks.scene",
+            "CleanBackgroundProcess",
+            "scene.notrigger"
+    };
+
+    private void dismissIfAd(String cls) {
+        for (String m : AD_MARKERS) {
+            if (cls.contains(m)) {
+                Log.w(TAG, "检测到 360 广告页面，自动关闭: " + cls);
+                main.postDelayed(() -> {
+                    try {
+                        performGlobalAction(GLOBAL_ACTION_BACK);
+                    } catch (Throwable ignore) {
+                    }
+                }, 350);
+                return;
+            }
+        }
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         // ---- 通话中：把界面文字变化当作"有人在说话"的信号 ----
@@ -309,6 +337,9 @@ public class ClickService extends AccessibilityService {
 
         CharSequence cs = event.getClassName();
         String cls = (cs == null) ? "" : cs.toString();
+
+        // 先处理：秒掉 360 桌面的广告/加速页面
+        dismissIfAd(cls);
 
         if (cls.contains(CALL_ACTIVITY)) {
             lastCallEventAt = System.currentTimeMillis();
