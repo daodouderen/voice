@@ -58,9 +58,17 @@ public class ClickService extends AccessibilityService {
     private long armedUntil = 0;
     /** 豆包是否正处于语音通话界面。static：WakeWordService 也要查这个状态 */
     private static volatile boolean inCall = false;
+    /** 最近一次确认「还在通话中」的时间戳，用于识别卡死状态 */
+    public static volatile long lastCallEventAt = 0;
 
     public static boolean isInCall() {
         return inCall;
+    }
+
+    /** 看门狗用：通话状态长时间没有更新时，强制解除，避免永久卡在"通话中" */
+    public static void forceClearCall() {
+        inCall = false;
+        lastCallEventAt = 0;
     }
 
     // ------------------------------------------------------------------
@@ -156,6 +164,7 @@ public class ClickService extends AccessibilityService {
             String cls = (cs == null) ? "" : cs.toString();
             if (cls.contains(CALL_ACTIVITY)) {
                 inCall = true;
+                lastCallEventAt = System.currentTimeMillis();
             } else if (inCall) {
                 inCall = false;
                 Log.w(TAG, "call ended -> resume wake word");

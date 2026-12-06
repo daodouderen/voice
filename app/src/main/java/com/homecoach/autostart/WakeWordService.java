@@ -65,7 +65,37 @@ public class WakeWordService extends Service {
         sInstance = this;
         createChannel();
         startForeground(NOTIF_ID, buildNotification("正在等待你说「豆包豆包」"));
+        main.postDelayed(watchdog, 10000);
     }
+
+    /**
+     * 看门狗：每 10 秒自检一次。
+     * 能处理两种情况：
+     *  1) 通话结束后 resume() 因时序问题没生效 -> 重新开始监听
+     *  2) 通话状态标记卡在 true 再也不会更新 -> 超时 60 秒强制解除
+     */
+    private final Runnable watchdog = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (!listening) {
+                    boolean stale = ClickService.isInCall()
+                            && System.currentTimeMillis() - ClickService.lastCallEventAt > 60000;
+                    if (stale) {
+                        diag("watchdog: 通话状态卡死 60s，强制解除");
+                        ClickService.forceClearCall();
+                    }
+                    if (!ClickService.isInCall()) {
+                        diag("watchdog: 未在监听，尝试恢复");
+                        startListening();
+                    }
+                }
+            } catch (Throwable t) {
+                diag("watchdog error: " + t);
+            }
+            main.postDelayed(this, 10000);
+        }
+    };
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -80,6 +110,7 @@ public class WakeWordService extends Service {
 
     @Override
     public void onDestroy() {
+        main.removeCallbacks(watchdog);
         stopListening();
         releaseEngine();
         sInstance = null;
