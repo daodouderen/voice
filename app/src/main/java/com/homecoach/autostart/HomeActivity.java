@@ -52,6 +52,9 @@ public class HomeActivity extends Activity {
             MotionService.fire(this);
         });
 
+        // 结束通话：豆包的挂断按钮平时是隐藏的，这里会自动先点屏幕再点挂断
+        findViewById(R.id.btnHangup).setOnClickListener(v -> ClickService.requestHangup());
+
         findViewById(R.id.btnSettings).setOnClickListener(v ->
                 startActivity(new Intent(Settings.ACTION_SETTINGS)));
 

@@ -39,6 +39,12 @@ public class ClickService extends AccessibilityService {
 
     private static final String CONTAINER_ID = "com.larus.nova:id/real_time_call_ic_container";
     private static final String CALL_ID = "com.larus.nova:id/real_time_call";
+    private static final String HANGUP_ID = "com.larus.nova:id/voice_call_hangup";
+
+    /** 通话最长时长，到点自动挂断（防止忘挂断导致麦克风一直被占用） */
+    private static final long AUTO_HANGUP_MS = 10 * 60 * 1000L;
+    /** 按压 Home 离开通话界面后，隔多久自动挂断 */
+    private static final long LEAVE_HANGUP_MS = 2000L;
 
     /** 重试节奏：0 / 900 / 1800 / 2700 / 3600 ms 各试一次 */
     private static final long[] ATTEMPT_DELAYS = {0, 900, 1800, 2700, 3600};
@@ -105,6 +111,73 @@ public class ClickService extends AccessibilityService {
     // ------------------------------------------------------------------
     // 点击序列
     // ------------------------------------------------------------------
+
+    private final Runnable autoHangup = new Runnable() {
+        @Override
+        public void run() {
+            if (!inCall) return;
+            Log.w(TAG, "通话超时，自动挂断");
+            hangup();
+        }
+    };
+
+    private volatile boolean pendingHangup = false;
+
+    private final Runnable leaveHangup = new Runnable() {
+        @Override
+        public void run() {
+            if (!pendingHangup) return;
+            pendingHangup = false;
+            Log.w(TAG, "离开通话界面，执行挂断");
+            hangup();
+        }
+    };
+
+    /**
+     * 挂断当前通话。
+     * 豆包通话界面的挂断按钮平时是隐藏的，需要先点一下屏幕把它唤出来。
+     */
+    public void hangup() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return;
+
+        AccessibilityNodeInfo btn = findByViewId(root, HANGUP_ID);
+        if (btn != null) {
+            tapNode(btn, "hangup");
+            return;
+        }
+
+        // 控制栏隐藏中：点屏幕中央唤出，再找一次
+        Log.w(TAG, "挂断按钮未显示，先点屏幕唤出");
+        tapAt(540, 1500);
+        main.postDelayed(() -> {
+            AccessibilityNodeInfo r2 = getRootInActiveWindow();
+            if (r2 == null) return;
+            AccessibilityNodeInfo b2 = findByViewId(r2, HANGUP_ID);
+            if (b2 != null) {
+                tapNode(b2, "hangup-retry");
+            } else {
+                Log.w(TAG, "仍然找不到挂断按钮");
+            }
+        }, 500);
+    }
+
+    public static void requestHangup() {
+        ClickService s = sInstance;
+        if (s != null) s.hangup();
+    }
+
+    private void tapNode(AccessibilityNodeInfo node, String tag) {
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        if (r.width() <= 0 || r.height() <= 0) return;
+        Log.w(TAG, tag + " tap " + r.centerX() + "," + r.centerY());
+        if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            Log.w(TAG, tag + " ACTION_CLICK ok");
+        } else {
+            tapAt(r.centerX(), r.centerY());
+        }
+    }
 
     private final Runnable retry = new Runnable() {
         @Override
@@ -184,19 +257,38 @@ public class ClickService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            CharSequence cs = event.getClassName();
-            String cls = (cs == null) ? "" : cs.toString();
-            if (cls.contains(CALL_ACTIVITY)) {
+        if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+
+        CharSequence cs = event.getClassName();
+        String cls = (cs == null) ? "" : cs.toString();
+
+        if (cls.contains(CALL_ACTIVITY)) {
+            lastCallEventAt = System.currentTimeMillis();
+            if (!inCall) {
                 inCall = true;
-                lastCallEventAt = System.currentTimeMillis();
-                Log.w(TAG, "进入通话界面");
-            } else if (inCall) {
-                inCall = false;
-                Log.w(TAG, "通话结束 -> 恢复唤醒词监听");
-                WakeWordService.resume(getApplicationContext());
+                pendingHangup = false;
+                main.removeCallbacks(leaveHangup);
+                main.removeCallbacks(autoHangup);
+                main.postDelayed(autoHangup, AUTO_HANGUP_MS);
+                Log.w(TAG, "进入通话界面，10 分钟后自动挂断");
             }
+            return;
         }
+
+        if (!inCall) return;
+
+        // 通话中切到了我们自己的桌面 -> 说明用户想离开，2 秒后自动挂断
+        if (cls.contains("homecoach")) {
+            Log.w(TAG, "检测到离开通话界面，准备自动挂断");
+            pendingHangup = true;
+            main.removeCallbacks(leaveHangup);
+            main.postDelayed(leaveHangup, LEAVE_HANGUP_MS);
+        }
+
+        inCall = false;
+        main.removeCallbacks(autoHangup);
+        Log.w(TAG, "通话结束 -> 恢复唤醒词监听");
+        WakeWordService.resume(getApplicationContext());
     }
 
     // ------------------------------------------------------------------
