@@ -24,6 +24,9 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig;
 import com.k2fsa.sherpa.onnx.OnlineStream;
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig;
 
+import java.io.File;
+import java.io.FileOutputStream;
+
 /**
  * 唤醒词常驻监听（sherpa-onnx 离线 KWS，无需任何账号）。
  *
@@ -98,6 +101,32 @@ public class WakeWordService extends Service {
     public static boolean isListening() {
         WakeWordService s = sInstance;
         return s != null && s.listening;
+    }
+
+    // ------------------------------------------------------------------
+    // 诊断输出
+    // ------------------------------------------------------------------
+
+    /**
+     * 360 OS 只放行 Warning/Error 级别的第三方日志（Log.i 会被吞掉），
+     * 所以统一用 Log.w，并同时追加写入外部文件，方便 adb pull 出来看：
+     *   /sdcard/Android/data/com.homecoach.autostart/files/status.txt
+     */
+    private void diag(String msg) {
+        Log.w(TAG, msg);
+        try {
+            File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, "status.txt");
+            if (f.exists() && f.length() > 64 * 1024) f.delete();
+            FileOutputStream fos = new FileOutputStream(f, true);
+            String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            fos.write((ts + "  " + msg + "\n").getBytes("UTF-8"));
+            fos.close();
+        } catch (Throwable ignore) {
+        }
     }
 
     // ------------------------------------------------------------------
@@ -205,7 +234,7 @@ public class WakeWordService extends Service {
 
         worker = new Thread(this::loop, "kws-worker");
         worker.start();
-        Log.i(TAG, "listening started");
+        diag("listening started");
     }
 
     /**
@@ -224,7 +253,7 @@ public class WakeWordService extends Service {
         int minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) minBuf = SAMPLE_RATE * 2;
-        Log.i(TAG, "minBufSize = " + minBuf);
+        diag("minBufSize = " + minBuf);
 
         for (int i = 0; i < sources.length; i++) {
             AudioRecord ar = null;
@@ -235,10 +264,10 @@ public class WakeWordService extends Service {
                         AudioFormat.ENCODING_PCM_16BIT,
                         minBuf * 4);   // 给足缓冲，避免 underrun
                 if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
-                    Log.i(TAG, "AudioRecord OK, source=" + names[i]);
+                    diag("AudioRecord OK, source=" + names[i]);
                     return ar;
                 }
-                Log.e(TAG, "AudioRecord 失败, source=" + names[i] + " state=" + ar.getState());
+                diag("AudioRecord 失败, source=" + names[i] + " state=" + ar.getState());
             } catch (Throwable t) {
                 Log.e(TAG, "AudioRecord 异常, source=" + names[i], t);
             }
@@ -263,9 +292,9 @@ public class WakeWordService extends Service {
                 int n = audioRecord.read(pcm, 0, pcm.length);
                 if (n <= 0) continue;
 
-                // 每秒打印一次音量电平，用来确认麦克风是否真的在采集
+                // 每 5 秒记录一次音量电平，用来确认麦克风是否真的在采集
                 long now = System.currentTimeMillis();
-                if (now - lastLevelLog > 1000) {
+                if (now - lastLevelLog > 5000) {
                     lastLevelLog = now;
                     long sum = 0;
                     int peak = 0;
@@ -275,7 +304,7 @@ public class WakeWordService extends Service {
                         if (v > peak) peak = v;
                     }
                     double rms = Math.sqrt((double) sum / n);
-                    Log.i(TAG, "level rms=" + Math.round(rms) + " peak=" + peak);
+                    diag("level rms=" + Math.round(rms) + " peak=" + peak);
                 }
 
                 for (int i = 0; i < n; i++) samples[i] = pcm[i] / 32768.0f;
@@ -288,7 +317,7 @@ public class WakeWordService extends Service {
                 KeywordSpotterResult r = kws.getResult(stream);
                 String keyword = (r == null) ? null : r.getKeyword();
                 if (keyword != null && !keyword.isEmpty()) {
-                    Log.i(TAG, "wake word detected: " + keyword);
+                    diag("wake word detected: " + keyword);
                     kws.reset(stream);
                     onWake();
                     break;
