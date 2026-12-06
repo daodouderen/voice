@@ -40,6 +40,8 @@ public class ClickService extends AccessibilityService {
     private static final String CONTAINER_ID = "com.larus.nova:id/real_time_call_ic_container";
     private static final String CALL_ID = "com.larus.nova:id/real_time_call";
     private static final String HANGUP_ID = "com.larus.nova:id/voice_call_hangup";
+    /** 字幕开关。content-desc 是状态指示："显示字幕"=当前关着，"关闭字幕"=当前开着 */
+    private static final String SUBTITLE_ID = "com.larus.nova:id/realtime_call_subtitle_button";
 
     /**
      * 静默自动挂断：通话中如果界面文字（字幕/状态）连续这么久没有变化，
@@ -141,6 +143,41 @@ public class ClickService extends AccessibilityService {
                 Log.w(TAG, "silenceChecker error: " + t);
             }
             main.postDelayed(this, SILENCE_TICK_MS);
+        }
+    };
+
+    /**
+     * 进入通话后自动打开字幕。
+     *
+     * 为什么需要：静默挂断是"看界面文字有没有变化"来判断有没有人在说话。
+     * 字幕关掉时，豆包的回答完全不产生文字变化，正常聊天也会被误判成"人走了"。
+     * 打开字幕后，豆包每说一句字幕就刷新一次，判断立刻变准。
+     *
+     * 注意不要盲点：按钮的 content-desc 就是当前状态，
+     * "显示字幕" = 当前关闭（要点），"关闭字幕" = 当前已开（别动）。
+     */
+    private final Runnable enableSubtitle = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                AccessibilityNodeInfo root = getRootInActiveWindow();
+                if (root == null) return;
+                AccessibilityNodeInfo btn = findByViewId(root, SUBTITLE_ID);
+                if (btn == null) {
+                    Log.w(TAG, "字幕按钮未找到，跳过");
+                    return;
+                }
+                CharSequence d = btn.getContentDescription();
+                String desc = (d == null) ? "" : d.toString();
+                Log.w(TAG, "字幕按钮状态: " + desc);
+                if (desc.contains("显示字幕")) {
+                    tapNode(btn, "enable-subtitle");
+                } else {
+                    Log.w(TAG, "字幕已经是开启状态，不用动");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "enableSubtitle error: " + t);
+            }
         }
     };
 
@@ -351,6 +388,8 @@ public class ClickService extends AccessibilityService {
                 lastTextReadAt = 0;
                 main.removeCallbacks(leaveHangup);
                 Log.w(TAG, "进入通话界面（静默 " + (SILENCE_TIMEOUT_MS / 60000) + " 分钟自动挂断）");
+                // 等界面稳定后打开字幕，保证静默检测有文字可看
+                main.postDelayed(enableSubtitle, 2500);
             }
             return;
         }

@@ -8,7 +8,9 @@ android {
 
     defaultConfig {
         applicationId "com.homecoach.autostart"
-        minSdk 21
+        // dispatchGesture / GestureDescription 是 API 24 才有的，
+        // 设成 21 的话在 Android 5/6 上运行会 NoSuchMethodError，所以最低 24
+        minSdk 24
         // 故意锁定 27：设备是 Android 8.1，targetSdk 27 可保持旧版后台/前台服务行为
         targetSdk 27
         versionCode 2
