@@ -42,12 +42,15 @@ public class ClickService extends AccessibilityService {
     private static final String HANGUP_ID = "com.larus.nova:id/voice_call_hangup";
 
     /**
-     * 通话时长兜底。0 = 不限制（默认）。
-     * 练口语很容易聊 20-30 分钟，用固定时长掐断是错的；
-     * 真正的"用户走了"信号是「离开通话界面」或「点了结束按钮」。
-     * 只有在极端情况（忘了挂断）才需要这个兜底，按需改成 60*60*1000L。
+     * 静默自动挂断：通话中如果界面文字（字幕/状态）连续这么久没有变化，
+     * 判定为"人已经走了"，自动挂断。
+     *
+     * 为什么不用音频电平：通话期间麦克风被豆包独占，我们读不到音频，
+     * 硬抢会让豆包聋掉。所以改用无障碍读豆包的界面文字作为"有人在说话"的代理信号。
      */
-    private static final long AUTO_HANGUP_MS = 0L;
+    private static final long SILENCE_TIMEOUT_MS = 10 * 60 * 1000L;
+    /** 静默检查的轮询间隔 */
+    private static final long SILENCE_TICK_MS = 30 * 1000L;
     /** 按压 Home 离开通话界面后，隔多久自动挂断 */
     private static final long LEAVE_HANGUP_MS = 2000L;
 
@@ -103,6 +106,8 @@ public class ClickService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         sInstance = this;
+        main.removeCallbacks(silenceChecker);
+        main.postDelayed(silenceChecker, SILENCE_TICK_MS);
         Log.w(TAG, "connected");
     }
 
@@ -116,6 +121,28 @@ public class ClickService extends AccessibilityService {
     // ------------------------------------------------------------------
     // 点击序列
     // ------------------------------------------------------------------
+
+    /** 最近一次"通话界面有新内容"的时间（有变化说明有人在说话） */
+    private volatile long lastCallActivityAt = 0;
+    private volatile String lastCallText = "";
+    private long lastTextReadAt = 0;
+
+    private final Runnable silenceChecker = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (inCall && lastCallActivityAt > 0
+                        && System.currentTimeMillis() - lastCallActivityAt > SILENCE_TIMEOUT_MS) {
+                    Log.w(TAG, "通话静默超过 " + (SILENCE_TIMEOUT_MS / 60000) + " 分钟，自动挂断");
+                    lastCallActivityAt = 0;
+                    hangup();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "silenceChecker error: " + t);
+            }
+            main.postDelayed(this, SILENCE_TICK_MS);
+        }
+    };
 
     private final Runnable autoHangup = new Runnable() {
         @Override
@@ -273,6 +300,11 @@ public class ClickService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        // ---- 通话中：把界面文字变化当作"有人在说话"的信号 ----
+        if (inCall) {
+            maybeTrackCallActivity();
+        }
+
         if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
 
         CharSequence cs = event.getClassName();
@@ -283,14 +315,11 @@ public class ClickService extends AccessibilityService {
             if (!inCall) {
                 inCall = true;
                 pendingHangup = false;
+                lastCallActivityAt = System.currentTimeMillis();
+                lastCallText = "";
+                lastTextReadAt = 0;
                 main.removeCallbacks(leaveHangup);
-                main.removeCallbacks(autoHangup);
-                if (AUTO_HANGUP_MS > 0) {
-                    main.postDelayed(autoHangup, AUTO_HANGUP_MS);
-                    Log.w(TAG, "进入通话界面（时长兜底 " + (AUTO_HANGUP_MS / 60000) + " 分钟）");
-                } else {
-                    Log.w(TAG, "进入通话界面（不限时长）");
-                }
+                Log.w(TAG, "进入通话界面（静默 " + (SILENCE_TIMEOUT_MS / 60000) + " 分钟自动挂断）");
             }
             return;
         }
@@ -336,6 +365,49 @@ public class ClickService extends AccessibilityService {
             return true;
         }
         return false;
+    }
+
+    // ------------------------------------------------------------------
+    // 静默检测：读通话界面文字，变化即视为"有人在说话"
+    // ------------------------------------------------------------------
+
+    private void maybeTrackCallActivity() {
+        long now = System.currentTimeMillis();
+        if (now - lastTextReadAt < 2000) return;   // 最多 2 秒读一次，别太耗
+        lastTextReadAt = now;
+
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null) return;
+        CharSequence pkg = root.getPackageName();
+        if (pkg == null || !PKG_DOUBAO.contentEquals(pkg)) return;
+
+        String t = collectText(root);
+        if (t != null && !t.equals(lastCallText)) {
+            lastCallText = t;
+            lastCallActivityAt = now;
+            Log.w(TAG, "通话界面有新内容，重置静默计时");
+        }
+    }
+
+    private String collectText(AccessibilityNodeInfo root) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            collectInto(root, sb, 0);
+        } catch (Throwable ignore) {
+        }
+        return sb.toString();
+    }
+
+    private void collectInto(AccessibilityNodeInfo n, StringBuilder sb, int depth) {
+        if (n == null || depth > 12 || sb.length() > 4000) return;
+        CharSequence t = n.getText();
+        if (t != null && t.length() > 0) sb.append(t);
+        CharSequence d = n.getContentDescription();
+        if (d != null && d.length() > 0) sb.append(d);
+        int c = n.getChildCount();
+        for (int i = 0; i < c; i++) {
+            collectInto(n.getChild(i), sb, depth + 1);
+        }
     }
 
     // ------------------------------------------------------------------
