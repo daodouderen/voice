@@ -1,0 +1,61 @@
+name: Build APK
+
+# 说明：这里假设 **仓库根目录 = android-app 目录的内容**
+# （即 settings.gradle / build.gradle / app/ 直接位于仓库根）。
+# 如果你把 android-app 作为子目录提交，请给下面两个 run 步骤加
+#   working-directory: android-app
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Sanity check（仓库根目录必须是 android-app 的内容）
+        run: |
+          if [ ! -f settings.gradle ]; then
+            echo "::error::仓库根目录缺少 settings.gradle。"
+            echo "::error::请把 github 文件夹里的**内容**（settings.gradle、app、.github 等）上传到仓库根，而不是整个 github 文件夹。"
+            echo "--- 当前仓库根目录内容 ---"
+            ls -la
+            exit 1
+          fi
+          echo "OK: settings.gradle 在仓库根目录"
+
+      - name: Install SDK platform & build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - name: Set up Gradle (无需 gradle wrapper)
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: homecoach-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30

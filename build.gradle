@@ -1,0 +1,5 @@
+// 根构建脚本。本项目**不依赖任何第三方库**，
+// 首次构建只需要联网下载 Android Gradle Plugin 和 SDK。
+plugins {
+    id 'com.android.application' version '8.1.4' apply false
+}

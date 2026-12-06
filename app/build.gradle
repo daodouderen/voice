@@ -1,0 +1,34 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.homecoach.autostart'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.homecoach.autostart"
+        minSdk 21
+        // 故意锁定 27：设备是 Android 8.1，targetSdk 27 可保持旧版后台/前台服务行为
+        targetSdk 27
+        versionCode 1
+        versionName "1.0"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+}
+
+// 唯一的第三方依赖：离线唤醒词引擎（Android 5.0+，体积约 1MB）
+// 如改用开源的 sherpa-onnx KWS，删掉这一行即可，其余代码不变。
+dependencies {
+    implementation 'ai.picovoice:porcupine-android:3.0.2'
+}

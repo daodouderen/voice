@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">回家口语教练</string>
+    <string name="accessibility_label">豆包语音通话自动点击</string>
+    <string name="accessibility_desc">用于在检测到有人进入客厅时，自动点击豆包界面上的「打电话」按钮。本服务只读取豆包界面的按钮节点，不采集、不上传任何内容。</string>
+</resources>
