@@ -1,9 +1,11 @@
 name: Build APK
 
-# 说明：这里假设 **仓库根目录 = android-app 目录的内容**
-# （即 settings.gradle / build.gradle / app/ 直接位于仓库根）。
-# 如果你把 android-app 作为子目录提交，请给下面两个 run 步骤加
-#   working-directory: android-app
+# 说明：仓库根目录 = android-app 目录的内容
+# （settings.gradle / build.gradle / app/ 直接位于仓库根）
+#
+# 注意：这里**不使用** android-actions/setup-android。
+# GitHub 的 ubuntu-latest runner 已预装 Android SDK（ANDROID_HOME 已设置），
+# 那个 action 近期经常在下载 cmdline-tools 时失败，导致整个构建 9 秒就挂。
 
 on:
   push:
@@ -25,26 +27,38 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Sanity check（仓库根目录必须是 android-app 的内容）
         run: |
           if [ ! -f settings.gradle ]; then
             echo "::error::仓库根目录缺少 settings.gradle。"
-            echo "::error::请把 github 文件夹里的**内容**（settings.gradle、app、.github 等）上传到仓库根，而不是整个 github 文件夹。"
+            echo "::error::请把 github 文件夹里的内容上传到仓库根，而不是整个 github 文件夹。"
             echo "--- 当前仓库根目录内容 ---"
             ls -la
             exit 1
           fi
           echo "OK: settings.gradle 在仓库根目录"
 
-      - name: Install SDK platform & build-tools
+      - name: Show preinstalled Android SDK
         run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "--- platforms ---"
+          ls "$ANDROID_HOME/platforms" 2>/dev/null || true
+          echo "--- build-tools ---"
+          ls "$ANDROID_HOME/build-tools" 2>/dev/null || true
 
-      - name: Set up Gradle (无需 gradle wrapper)
+      - name: Ensure SDK 34
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | head -1)
+          echo "sdkmanager: $SDKMANAGER"
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" || true
+          else
+            echo "::warning::未找到 sdkmanager，跳过，依赖预装 SDK"
+          fi
+
+      - name: Set up Gradle（无需 gradle wrapper）
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.5'
