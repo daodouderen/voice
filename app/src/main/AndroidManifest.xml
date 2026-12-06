@@ -29,6 +29,21 @@
             </intent-filter>
         </activity>
 
+        <!-- 极简桌面：替代 360 桌面（那个「场景推荐」广告删不掉，只能整体替换） -->
+        <activity
+            android:name=".HomeActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:stateNotNeeded="true"
+            android:excludeFromRecents="true"
+            android:screenOrientation="portrait">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <!-- 摄像头检测前台服务 -->
         <service
             android:name=".MotionService"

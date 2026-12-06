@@ -1,6 +1,9 @@
 package com.homecoach.autostart;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.graphics.Path;
+import android.graphics.Rect;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -117,12 +120,50 @@ public class ClickService extends AccessibilityService {
         }
         if (clickable == null) clickable = node;
 
+        // 路径一：标准无障碍点击
         if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             armedUntil = 0;
-            Log.i(TAG, "clicked call button (" + clickable.getClassName() + ")");
-        } else {
-            Log.w(TAG, "performAction(CLICK) returned false");
+            Log.i(TAG, "clicked via ACTION_CLICK (" + clickable.getClassName() + ")");
+            return;
         }
+
+        // 路径二：实测豆包的 real_time_call_ic_container 是自定义 FrameLayout，
+        // 声明 clickable=true 但 performAction(ACTION_CLICK) 返回 false。
+        // 退回手势点击——在节点中心派发一次真实触摸，等价于用手指点。
+        Log.w(TAG, "ACTION_CLICK returned false, fallback to dispatchGesture");
+        if (tapByGesture(node)) {
+            armedUntil = 0;
+            Log.i(TAG, "clicked via dispatchGesture at " + boundsOf(node));
+        } else {
+            Log.e(TAG, "dispatchGesture also failed");
+        }
+    }
+
+    /** 在节点中心派发一次 60ms 的单击手势 */
+    private boolean tapByGesture(AccessibilityNodeInfo node) {
+        try {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            if (r.width() <= 0 || r.height() <= 0) return false;
+
+            Path path = new Path();
+            path.moveTo(r.centerX(), r.centerY());
+            GestureDescription.StrokeDescription stroke =
+                    new GestureDescription.StrokeDescription(path, 0, 60);
+            GestureDescription gesture = new GestureDescription.Builder()
+                    .addStroke(stroke)
+                    .build();
+            return dispatchGesture(gesture, null, null);
+        } catch (Throwable t) {
+            Log.e(TAG, "tapByGesture error", t);
+            return false;
+        }
+    }
+
+    private String boundsOf(AccessibilityNodeInfo node) {
+        Rect r = new Rect();
+        node.getBoundsInScreen(r);
+        return r.centerX() + "," + r.centerY();
     }
 
     private AccessibilityNodeInfo findByViewId(AccessibilityNodeInfo root, String viewId) {
