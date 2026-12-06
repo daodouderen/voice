@@ -41,8 +41,13 @@ public class ClickService extends AccessibilityService {
     private static final String CALL_ID = "com.larus.nova:id/real_time_call";
     private static final String HANGUP_ID = "com.larus.nova:id/voice_call_hangup";
 
-    /** 通话最长时长，到点自动挂断（防止忘挂断导致麦克风一直被占用） */
-    private static final long AUTO_HANGUP_MS = 10 * 60 * 1000L;
+    /**
+     * 通话时长兜底。0 = 不限制（默认）。
+     * 练口语很容易聊 20-30 分钟，用固定时长掐断是错的；
+     * 真正的"用户走了"信号是「离开通话界面」或「点了结束按钮」。
+     * 只有在极端情况（忘了挂断）才需要这个兜底，按需改成 60*60*1000L。
+     */
+    private static final long AUTO_HANGUP_MS = 0L;
     /** 按压 Home 离开通话界面后，隔多久自动挂断 */
     private static final long LEAVE_HANGUP_MS = 2000L;
 
@@ -122,6 +127,17 @@ public class ClickService extends AccessibilityService {
     };
 
     private volatile boolean pendingHangup = false;
+
+    private final Runnable afterHangup = new Runnable() {
+        @Override
+        public void run() {
+            if (!inCall) return;
+            inCall = false;
+            main.removeCallbacks(autoHangup);
+            Log.w(TAG, "挂断后收尾 -> 恢复唤醒词监听");
+            WakeWordService.resume(getApplicationContext());
+        }
+    };
 
     private final Runnable leaveHangup = new Runnable() {
         @Override
@@ -269,26 +285,41 @@ public class ClickService extends AccessibilityService {
                 pendingHangup = false;
                 main.removeCallbacks(leaveHangup);
                 main.removeCallbacks(autoHangup);
-                main.postDelayed(autoHangup, AUTO_HANGUP_MS);
-                Log.w(TAG, "进入通话界面，10 分钟后自动挂断");
+                if (AUTO_HANGUP_MS > 0) {
+                    main.postDelayed(autoHangup, AUTO_HANGUP_MS);
+                    Log.w(TAG, "进入通话界面（时长兜底 " + (AUTO_HANGUP_MS / 60000) + " 分钟）");
+                } else {
+                    Log.w(TAG, "进入通话界面（不限时长）");
+                }
             }
             return;
         }
 
         if (!inCall) return;
 
-        // 通话中切到了我们自己的桌面 -> 说明用户想离开，2 秒后自动挂断
+        // 情况 A：豆包自己切回了聊天页 —— 说明通话真的结束了，可以安全恢复监听
+        if (cls.contains(PKG_DOUBAO)) {
+            inCall = false;
+            main.removeCallbacks(autoHangup);
+            main.removeCallbacks(leaveHangup);
+            main.removeCallbacks(afterHangup);
+            Log.w(TAG, "通话结束（豆包回到聊天页）-> 恢复唤醒词监听");
+            WakeWordService.resume(getApplicationContext());
+            return;
+        }
+
+        // 情况 B：回到了我们自己的桌面 —— 用户想离开，2 秒后自动挂断
         if (cls.contains("homecoach")) {
-            Log.w(TAG, "检测到离开通话界面，准备自动挂断");
+            Log.w(TAG, "离开通话界面到桌面，2 秒后挂断");
             pendingHangup = true;
             main.removeCallbacks(leaveHangup);
             main.postDelayed(leaveHangup, LEAVE_HANGUP_MS);
+            main.postDelayed(afterHangup, LEAVE_HANGUP_MS + 3000);
+            return;
         }
 
-        inCall = false;
-        main.removeCallbacks(autoHangup);
-        Log.w(TAG, "通话结束 -> 恢复唤醒词监听");
-        WakeWordService.resume(getApplicationContext());
+        // 情况 C：切到了别的 App —— 豆包通话可能仍在后台，绝不抢麦克风
+        Log.w(TAG, "切到其他应用，通话可能仍在后台，暂不恢复监听");
     }
 
     // ------------------------------------------------------------------
