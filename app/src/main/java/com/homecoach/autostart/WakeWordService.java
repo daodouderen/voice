@@ -359,6 +359,7 @@ public class WakeWordService extends Service {
         short[] pcm = new short[1600];      // 100ms
         float[] samples = new float[pcm.length];
         long lastLevelLog = 0;
+        long lastDataAt = System.currentTimeMillis();
         boolean detected = false;
 
         try {
@@ -367,8 +368,38 @@ public class WakeWordService extends Service {
                 AudioRecord ar = audioRecord;
                 if (ar == null) break;
 
-                int n = ar.read(pcm, 0, pcm.length);
-                if (n <= 0) continue;
+                // 用非阻塞读：息屏 / HAL 被抢占时 read() 会一直阻塞，
+                // 线程会永久卡死，屏幕再亮也不会恢复（在 iQOO 8 上实测过）。
+                int n = ar.read(pcm, 0, pcm.length, AudioRecord.READ_NON_BLOCKING);
+                if (n <= 0) {
+                    long idle = System.currentTimeMillis() - lastDataAt;
+                    if (idle > 15000) {
+                        // 15 秒没有任何音频数据：重建录音通道
+                        diag("音频 " + (idle / 1000) + " 秒无数据，重建 AudioRecord");
+                        releaseRecorder();
+                        audioRecord = createRecord();
+                        AudioRecord fresh = audioRecord;
+                        if (fresh == null) {
+                            diag("重建失败，退出监听");
+                            break;
+                        }
+                        try {
+                            fresh.startRecording();
+                            lastDataAt = System.currentTimeMillis();
+                            diag("重建成功，恢复监听");
+                        } catch (Throwable t) {
+                            diag("重建后 startRecording 失败: " + t);
+                            break;
+                        }
+                    } else {
+                        try {
+                            Thread.sleep(20);
+                        } catch (InterruptedException ignore) {
+                        }
+                    }
+                    continue;
+                }
+                lastDataAt = System.currentTimeMillis();
 
                 long now = System.currentTimeMillis();
                 if (now - lastLevelLog > 5000) {

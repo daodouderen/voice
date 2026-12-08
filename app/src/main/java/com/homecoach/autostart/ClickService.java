@@ -265,6 +265,19 @@ public class ClickService extends AccessibilityService {
     }
 
     /** 点击过程也写文件，否则出问题时完全抓瞎（360 OS 只放行 W/E 日志） */
+    /** 用真实界面节点确认"是否真的在通话页"，比只看事件标记可靠 */
+    private boolean isReallyInCall() {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return false;
+            return findByViewId(root, "com.larus.nova:id/realtime_call_root") != null
+                    || findByViewId(root, "com.larus.nova:id/voice_call_hangup") != null
+                    || findByViewId(root, "com.larus.nova:id/realtime_call_root_header") != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private void diag(String msg) {
         Log.w(TAG, msg);
         try {
@@ -286,7 +299,15 @@ public class ClickService extends AccessibilityService {
         @Override
         public void run() {
             try {
-                if (inCall) return;                                  // 已经进通话了
+                // inCall 可能是误判：点击后短暂进了通话页又退回聊天页，
+                // 但退出事件没到，标记卡在 true，后续重试就全被跳过了。
+                // 所以先确认当前真的在通话界面，否则重置继续重试。
+                if (inCall) {
+                    if (isReallyInCall()) return;
+                    Log.w(TAG, "inCall 标记与实际不符，重置后继续重试");
+                    diag("inCall 误判，重置后继续重试");
+                    inCall = false;
+                }
                 if (System.currentTimeMillis() > armedUntil) return;  // 窗口过期
 
                 AccessibilityNodeInfo root = getRootInActiveWindow();
