@@ -357,7 +357,6 @@ public class WakeWordService extends Service {
     private void loop() {
         OnlineStream stream = null;
         short[] pcm = new short[1600];      // 100ms
-        float[] samples = new float[pcm.length];
         long lastLevelLog = 0;
         long lastDataAt = System.currentTimeMillis();
         boolean detected = false;
@@ -414,8 +413,12 @@ public class WakeWordService extends Service {
                     diag("level rms=" + Math.round(Math.sqrt((double) sum / n)) + " peak=" + peak);
                 }
 
-                for (int i = 0; i < n; i++) samples[i] = pcm[i] / 32768.0f;
-                stream.acceptWaveform(samples, SAMPLE_RATE);
+                // 关键：非阻塞读返回的 n 经常小于缓冲区长度，
+                // 必须只把真实的 n 个样本喂给识别引擎，
+                // 否则尾部残留数据会让音频序列错乱，永远识别不出来。
+                float[] chunk = new float[n];
+                for (int i = 0; i < n; i++) chunk[i] = pcm[i] / 32768.0f;
+                stream.acceptWaveform(chunk, SAMPLE_RATE);
 
                 while (listening && kws.isReady(stream)) {
                     kws.decode(stream);
